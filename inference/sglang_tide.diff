@@ -1,0 +1,1017 @@
+diff --git a/python/sglang/srt/entrypoints/engine.py b/python/sglang/srt/entrypoints/engine.py
+index 34b071486..5986622ef 100644
+--- a/python/sglang/srt/entrypoints/engine.py
++++ b/python/sglang/srt/entrypoints/engine.py
+@@ -497,6 +497,7 @@ class Engine(EngineBase):
+         self,
+         model_path: str,
+         load_format: Optional[str] = None,
++        is_draft_model: bool = False,
+     ):
+         """Update the weights from disk inplace without re-launching the engine.
+ 
+@@ -507,6 +508,7 @@ class Engine(EngineBase):
+         obj = UpdateWeightFromDiskReqInput(
+             model_path=model_path,
+             load_format=load_format,
++            is_draft_model=is_draft_model,
+         )
+ 
+         return self.loop.run_until_complete(
+diff --git a/python/sglang/srt/layers/logits_processor.py b/python/sglang/srt/layers/logits_processor.py
+index 9b249b28d..858d99c94 100644
+--- a/python/sglang/srt/layers/logits_processor.py
++++ b/python/sglang/srt/layers/logits_processor.py
+@@ -62,6 +62,7 @@ class LogitsProcessorOutput:
+     # Used by speculative decoding (EAGLE)
+     # The last hidden layers
+     hidden_states: Optional[torch.Tensor] = None
++    last_hidden_states: Optional[torch.Tensor] = None
+ 
+     ## Part 2: This part will be assigned in python/sglang/srt/layers/sampler.py::Sampler
+     # he log probs of output tokens, if SGLANG_RETURN_ORIGINAL_LOGPROB = True, will get the log probs before applying temperature. If False, will get the log probs before applying temperature.
+@@ -456,6 +457,7 @@ class LogitsProcessor(nn.Module):
+         )
+ 
+         hidden_states_to_store: Optional[torch.Tensor] = None
++        last_hidden_states_to_store: Optional[torch.Tensor] = None
+         if logits_metadata.capture_hidden_mode.need_capture():
+             if logits_metadata.capture_hidden_mode.is_full():
+                 if aux_hidden_states is not None:
+@@ -463,6 +465,7 @@ class LogitsProcessor(nn.Module):
+                     hidden_states_to_store = aux_hidden_states
+                 else:
+                     hidden_states_to_store = hidden_states
++                last_hidden_states_to_store = hidden_states
+             elif logits_metadata.capture_hidden_mode.is_last():
+                 # Get the last token hidden states. If sample_indices is None,
+                 # pruned states only contain the last tokens already.
+@@ -479,6 +482,7 @@ class LogitsProcessor(nn.Module):
+                         if sample_indices is not None
+                         else pruned_states
+                     )
++                last_hidden_states_to_store = hidden_states_to_store
+             else:
+                 assert False, "Should never reach"
+ 
+@@ -487,6 +491,7 @@ class LogitsProcessor(nn.Module):
+             return LogitsProcessorOutput(
+                 next_token_logits=sampled_logits,
+                 hidden_states=hidden_states_to_store,
++                last_hidden_states=last_hidden_states_to_store,
+             )
+         else:
+             input_logprobs = logits[input_logprob_indices]
+@@ -540,6 +545,7 @@ class LogitsProcessor(nn.Module):
+                 input_top_logprobs_val=input_top_logprobs_val,
+                 input_top_logprobs_idx=input_top_logprobs_idx,
+                 hidden_states=hidden_states_to_store,
++                last_hidden_states=last_hidden_states_to_store,
+                 input_token_ids_logprobs_val=input_token_ids_logprobs_val,
+                 input_token_ids_logprobs_idx=input_token_ids_logprobs_idx,
+             )
+diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
+index 3e740621f..c82096e8d 100644
+--- a/python/sglang/srt/managers/io_struct.py
++++ b/python/sglang/srt/managers/io_struct.py
+@@ -1016,6 +1016,8 @@ class UpdateWeightFromDiskReqInput(BaseReq):
+     load_format: Optional[str] = None
+     # Whether to abort all requests before updating weights
+     abort_all_requests: bool = False
++    # Whether the new weights are draft model weights used for speculative decoding
++    is_draft_model: bool = False
+     # Optional: Update weight version along with weights
+     weight_version: Optional[str] = None
+     # Whether to update weights asynchronously
+diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
+index 2a26797e9..c196d2cf3 100644
+--- a/python/sglang/srt/managers/schedule_batch.py
++++ b/python/sglang/srt/managers/schedule_batch.py
+@@ -618,6 +618,9 @@ class Req:
+             ) = None
+         self.hidden_states: List[List[float]] = []
+         self.hidden_states_tensor = None  # Note: use tensor instead of list to transfer hidden_states when PD + MTP
++        self.hidden_states_for_dump: torch.Tensor = None
++        self.last_hidden_states_for_dump: torch.Tensor = None
++        self.dump_tokens: int = 0
+         self.output_topk_p = None
+         self.output_topk_index = None
+ 
+@@ -674,6 +677,78 @@ class Req:
+         # For Matryoshka embeddings
+         self.dimensions = dimensions
+ 
++    def append_hidden_states_for_dump(
++        self, hidden_states: torch.Tensor, last_hidden_states: torch.Tensor
++    ):
++        num_new_tokens = hidden_states.shape[0]
++        H = hidden_states.shape[1]
++        H_last = last_hidden_states.shape[1]
++
++        hs_buf, _ = self._ensure_hs_buf(
++            "hs_for_dump",
++            hidden_states.device,
++            hidden_states.dtype,
++            self.dump_tokens * H + hidden_states.numel(),
++        )
++        hs_buf[self.dump_tokens * H : (self.dump_tokens + num_new_tokens) * H] = (
++            hidden_states.view(-1)
++        )
++        lhs_buf, _ = self._ensure_hs_buf(
++            "last_hs_for_dump",
++            last_hidden_states.device,
++            last_hidden_states.dtype,
++            self.dump_tokens * H_last + last_hidden_states.numel(),
++        )
++        lhs_buf[
++            self.dump_tokens * H_last : (self.dump_tokens + num_new_tokens) * H_last
++        ] = last_hidden_states.view(-1)
++        self.dump_tokens += num_new_tokens
++        self.hidden_states_for_dump = hs_buf[: self.dump_tokens * H].view(
++            self.dump_tokens, H
++        )
++        self.last_hidden_states_for_dump = lhs_buf[: self.dump_tokens * H_last].view(
++            self.dump_tokens, H_last
++        )
++
++    def _ensure_hs_buf(
++        self,
++        name: str,
++        device: torch.device,
++        dtype: torch.dtype,
++        needed_elems: int,
++        growth: float = 2.0,
++        min_elem: int = 32 * 1024 * 1024,
++    ):
++        """
++        Reusable expandable flat buffer (1D). Grows geometrically.
++        """
++        device_buf_attr = f"_{name}_flat_buf"
++        cap_attr = f"_{name}_flat_cap"
++
++        buf = getattr(self, device_buf_attr, None)
++        cap = getattr(self, cap_attr, 0)
++
++        need_new = (
++            buf is None
++            or cap < needed_elems
++            or buf.dtype != dtype
++            or buf.device != device
++        )
++
++        if need_new:
++            # geometric growth to reduce realloc frequency
++            new_cap = needed_elems
++            new_cap = max(needed_elems, int(needed_elems * growth), min_elem)
++            new_buf = torch.empty(new_cap, dtype=dtype, device=device)
++            if buf is not None:
++                new_buf[: buf.numel()].copy_(buf)
++            cap = new_cap
++            setattr(self, device_buf_attr, new_buf)
++            setattr(self, cap_attr, cap)
++            return new_buf, cap
++
++        return buf, cap
++
+     @property
+     def seqlen(self):
+         return len(self.origin_input_ids) + len(self.output_ids)
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index bfa1c0fc3..aba979ce1 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -475,6 +475,9 @@ class Scheduler(
+         else:
+             self.grammar_backend = None
+ 
++        # Init weight update queue used for prevent weight update while running request remains
++        self.pending_weight_update_queue: List[Req] = []
++
+         # Init schedule policy and new token estimation
+         self.policy = SchedulePolicy(
+             self.schedule_policy,
+@@ -977,6 +980,8 @@ class Scheduler(
+                 result = self.run_batch(batch)
+                 self.process_batch_result(batch, result)
+             else:
++                # If the running batch is empty and there are pending weight update requests, process them
++                self.maybe_process_pending_weight_update()
+                 # When the server is idle, do self-check and re-init some states
+                 self.self_check_during_idle()
+ 
+@@ -1134,6 +1139,16 @@ class Scheduler(
+                 self.return_health_check_ct += 1
+                 continue
+ 
++            if isinstance(recv_req, UpdateWeightFromDiskReqInput):
++                if not self.running_batch.is_empty():
++                    self.pending_weight_update_queue.append(recv_req)
++                    continue
++                else:
++                    output = self._request_dispatcher(recv_req)
++                    if output is not None:
++                        self.send_to_tokenizer.send_output(output, recv_req)
++                    continue
++
+             output = self._request_dispatcher(recv_req)
+             if output is not None:
+                 if isinstance(output, RpcReqOutput):
+@@ -2237,6 +2252,15 @@ class Scheduler(
+         idle_batch.prepare_for_idle()
+         return idle_batch
+ 
++    def maybe_process_pending_weight_update(self):
++        if self._is_no_request() and self.pending_weight_update_queue:
++            logger.info("Processing pending weight update requests")
++            for req in self.pending_weight_update_queue:
++                output = self._request_dispatcher(req)
++                if output is not None:
++                    self.send_to_tokenizer.send_output(output, req)
++            self.pending_weight_update_queue.clear()
++
+     def move_ready_grammar_requests(self):
+         """Move requests whose grammar objects are ready from grammar_queue to waiting_queue."""
+ 
+diff --git a/python/sglang/srt/managers/scheduler_output_processor_mixin.py b/python/sglang/srt/managers/scheduler_output_processor_mixin.py
+index d84491974..7411f68b6 100644
+--- a/python/sglang/srt/managers/scheduler_output_processor_mixin.py
++++ b/python/sglang/srt/managers/scheduler_output_processor_mixin.py
+@@ -138,22 +138,35 @@ class SchedulerOutputProcessorMixin:
+                             )
+                         logprob_pt += num_input_logprobs
+ 
++                    slice_range = slice(
++                        hidden_state_offset,
++                        hidden_state_offset := hidden_state_offset
++                        + len(req.origin_input_ids),
++                    )
+                     if (
+                         req.return_hidden_states
+                         and logits_output.hidden_states is not None
+                     ):
+                         req.hidden_states.append(
+-                            logits_output.hidden_states[
+-                                hidden_state_offset : (
+-                                    hidden_state_offset := hidden_state_offset
+-                                    + len(req.origin_input_ids)
+-                                )
+-                            ]
++                            logits_output.hidden_states[slice_range]
+                             .cpu()
+                             .clone()
+                             .tolist()
+                         )
+ 
++                    # Collect hidden states for dumping as torch.Tensor
++                    # These will be concatenated and saved later
++                    if (
++                        self.server_args.enable_dump_hidden_states
++                        and logits_output.hidden_states is not None
++                    ):
++                        req.hidden_states_for_dump = logits_output.hidden_states[
++                            slice_range
++                        ]
++                        req.last_hidden_states_for_dump = (
++                            logits_output.last_hidden_states[slice_range]
++                        )
++
+                     if req.grammar is not None:
+                         # FIXME: this try-except block is for handling unexpected xgrammar issue.
+                         try:
+diff --git a/python/sglang/srt/managers/scheduler_update_weights_mixin.py b/python/sglang/srt/managers/scheduler_update_weights_mixin.py
+index 1fde62ff1..ca34d8b3d 100644
+--- a/python/sglang/srt/managers/scheduler_update_weights_mixin.py
++++ b/python/sglang/srt/managers/scheduler_update_weights_mixin.py
+@@ -42,7 +42,13 @@ class SchedulerUpdateWeightsMixin:
+ 
+     def update_weights_from_disk(self, recv_req: UpdateWeightFromDiskReqInput):
+         """In-place update of the weights from disk."""
+-        success, message = self.tp_worker.update_weights_from_disk(recv_req)
++        if self.draft_worker is not None and recv_req.is_draft_model:
++            logger.info("Updating draft model weights from disk")
++            success, message = self.draft_worker.update_weights_from_disk(recv_req)
++        else:
++            logger.info("Updating target model weights from disk")
++            success, message = self.tp_worker.update_weights_from_disk(recv_req)
++
+         if success:
+             flush_cache_success = self.flush_cache()
+             assert flush_cache_success, "Cache flush failed after updating weights"
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index 8d3dd9af8..730826277 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -1180,10 +1180,16 @@ class TokenizerManager(TokenizerCommunicatorMixin):
+         if self.server_args.dp_size == 1:
+             result = await self.model_update_result
+             if result.success:
+-                self.served_model_name = obj.model_path
+-                self.server_args.model_path = obj.model_path
+-                self.server_args.load_format = obj.load_format
+-                self.model_path = obj.model_path
++                if obj.is_draft_model:
++                    self.server_args.speculative_draft_model_path = obj.model_path
++                    self.server_args.speculative_draft_model_load_format = (
++                        obj.load_format
++                    )
++                else:
++                    self.served_model_name = obj.model_path
++                    self.server_args.model_path = obj.model_path
++                    self.server_args.load_format = obj.load_format
++                    self.model_path = obj.model_path
+             return result.success, result.message, result.num_paused_requests
+         else:  # self.server_args.dp_size > 1
+             self.model_update_tmp = []
+@@ -1191,9 +1197,15 @@ class TokenizerManager(TokenizerCommunicatorMixin):
+ 
+             all_success = all([r.success for r in result])
+             if all_success is True:
+-                self.server_args.model_path = obj.model_path
+-                self.server_args.load_format = obj.load_format
+-                self.model_path = obj.model_path
++                if obj.is_draft_model:
++                    self.server_args.speculative_draft_model_path = obj.model_path
++                    self.server_args.speculative_draft_model_load_format = (
++                        obj.load_format
++                    )
++                else:
++                    self.server_args.model_path = obj.model_path
++                    self.server_args.load_format = obj.load_format
++                    self.model_path = obj.model_path
+             all_message = [r.message for r in result]
+             all_message = " | ".join(all_message)
+             all_paused_requests = [r.num_paused_requests for r in result]
+diff --git a/python/sglang/srt/model_executor/cuda_graph_runner.py b/python/sglang/srt/model_executor/cuda_graph_runner.py
+index 80f8c6564..604af7938 100644
+--- a/python/sglang/srt/model_executor/cuda_graph_runner.py
++++ b/python/sglang/srt/model_executor/cuda_graph_runner.py
+@@ -846,6 +846,11 @@ class CudaGraphRunner:
+                     if output.hidden_states is not None
+                     else None
+                 ),
++                last_hidden_states=(
++                    output.last_hidden_states[: self.raw_num_token]
++                    if output.last_hidden_states is not None
++                    else None
++                ),
+             )
+         else:
+             assert isinstance(output, PPProxyTensors)
+diff --git a/python/sglang/srt/model_executor/model_runner.py b/python/sglang/srt/model_executor/model_runner.py
+index f48775fb3..893c4b836 100644
+--- a/python/sglang/srt/model_executor/model_runner.py
++++ b/python/sglang/srt/model_executor/model_runner.py
+@@ -862,6 +862,7 @@ class ModelRunner:
+         model_path: str,
+         load_format: str,
+         weight_name_filter: Optional[Callable[[str], bool]] = None,
++        is_draft_model: bool = False,
+     ) -> tuple[bool, str]:
+         """Update engine weights in-place from the disk."""
+         logger.info(
+@@ -871,6 +872,20 @@ class ModelRunner:
+ 
+         target_device = torch.device(self.device)
+         self.model_config.model_path = model_path
++        if is_draft_model:
++            new_draft_model_config = ModelConfig.from_server_args(
++                    self.server_args,
++                    model_path=model_path,
++                    is_draft_model=True,
++                )
++            draft_vocab_size = getattr(
++                new_draft_model_config.hf_config, "draft_vocab_size", None
++            )
++            if draft_vocab_size is not None:
++                self.model.load_lm_head_from_target = False 
++            else:
++                self.model.load_lm_head_from_target = True
++            
+         load_config = LoadConfig(load_format=load_format)
+ 
+         # Only support DefaultModelLoader for now
+@@ -913,8 +928,12 @@ class ModelRunner:
+                 return False, message
+ 
+         self.model = model
+-        self.server_args.model_path = model_path
+-        self.server_args.load_format = load_format
++        if is_draft_model:
++            self.server_args.speculative_draft_model_path = model_path
++            self.server_args.speculative_draft_model_load_format = load_format
++        else:
++            self.server_args.model_path = model_path
++            self.server_args.load_format = load_format
+         self.load_config = load_config
+ 
+         logger.info("Update weights end.")
+diff --git a/python/sglang/srt/model_executor/npu_graph_runner.py b/python/sglang/srt/model_executor/npu_graph_runner.py
+index f9961a36f..cd423f07b 100644
+--- a/python/sglang/srt/model_executor/npu_graph_runner.py
++++ b/python/sglang/srt/model_executor/npu_graph_runner.py
+@@ -98,6 +98,11 @@ class NPUGraphRunner(CudaGraphRunner):
+                     if output.hidden_states is not None
+                     else None
+                 ),
++                last_hidden_states=(
++                    output.last_hidden_states[: self.raw_num_token]
++                    if output.last_hidden_states is not None
++                    else None
++                ),
+             )
+         else:
+             assert isinstance(output, PPProxyTensors)
+diff --git a/python/sglang/srt/model_executor/piecewise_cuda_graph_runner.py b/python/sglang/srt/model_executor/piecewise_cuda_graph_runner.py
+index af9f26278..ba7fa866e 100644
+--- a/python/sglang/srt/model_executor/piecewise_cuda_graph_runner.py
++++ b/python/sglang/srt/model_executor/piecewise_cuda_graph_runner.py
+@@ -500,6 +500,11 @@ class PiecewiseCudaGraphRunner:
+                         if output.hidden_states is not None
+                         else None
+                     ),
++                    last_hidden_states=(
++                        output.last_hidden_states[: self.raw_num_token]
++                        if output.last_hidden_states is not None
++                        else None
++                    ),
+                 )
+             else:
+                 assert isinstance(output, PPProxyTensors)
+diff --git a/python/sglang/srt/models/llama.py b/python/sglang/srt/models/llama.py
+index dbf6968ee..f036c96b2 100644
+--- a/python/sglang/srt/models/llama.py
++++ b/python/sglang/srt/models/llama.py
+@@ -703,9 +703,9 @@ class LlamaForCausalLM(nn.Module):
+ 
+     def set_embed_and_head(self, embed, head):
+         del self.model.embed_tokens.weight
+-        del self.lm_head.weight
+         self.model.embed_tokens.weight = embed
+-        self.lm_head.weight = head
++        with torch.no_grad():
++            self.lm_head.weight.data.copy_(head.data)
+         torch.cuda.empty_cache()
+         torch.cuda.synchronize()
+ 
+diff --git a/python/sglang/srt/server_args.py b/python/sglang/srt/server_args.py
+index 30d661cb3..976cbc191 100644
+--- a/python/sglang/srt/server_args.py
++++ b/python/sglang/srt/server_args.py
+@@ -505,6 +505,10 @@ class ServerArgs:
+     disable_fast_image_processor: bool = False
+     keep_mm_feature_on_device: bool = False
+     enable_return_hidden_states: bool = False
++    enable_dump_hidden_states: bool = False
++    hidden_states_dump_path: Optional[str] = None
++    dump_worker_num: int = 1
++    acceptance_rate_threshold: float = 1.0
+     scheduler_recv_interval: int = 1
+     numa_node: Optional[List[int]] = None
+     enable_deterministic_inference: bool = False
+@@ -3344,6 +3348,29 @@ class ServerArgs:
+             action="store_true",
+             help="Enable returning hidden states with responses.",
+         )
++        parser.add_argument(
++            "--enable-dump-hidden-states",
++            action="store_true",
++            help="Enable dumping hidden states to the specified path.",
++        )
++        parser.add_argument(
++            "--hidden-states-dump-path",
++            type=str,
++            default=ServerArgs.hidden_states_dump_path,
++            help="The path to dump hidden states.",
++        )
++        parser.add_argument(
++            "--acceptance-rate-threshold",
++            type=float,
++            default=1.0,
++            help="Only dump hidden states if speculative acceptance rate < threshold.",
++        )
++        parser.add_argument(
++            "--dump-worker-num",
++            type=int,
++            default=ServerArgs.dump_worker_num,
++            help="The number of worker processes to dump hidden states.",
++        )
+         parser.add_argument(
+             "--scheduler-recv-interval",
+             type=int,
+diff --git a/python/sglang/srt/speculative/eagle_draft_extend_cuda_graph_runner.py b/python/sglang/srt/speculative/eagle_draft_extend_cuda_graph_runner.py
+index d4b5aeb27..e3be6e394 100644
+--- a/python/sglang/srt/speculative/eagle_draft_extend_cuda_graph_runner.py
++++ b/python/sglang/srt/speculative/eagle_draft_extend_cuda_graph_runner.py
+@@ -408,6 +408,7 @@ class EAGLEDraftExtendCudaGraphRunner:
+             out = LogitsProcessorOutput(
+                 next_token_logits=out.next_token_logits[:raw_bs],
+                 hidden_states=out.hidden_states[:raw_bs],
++                last_hidden_states=out.last_hidden_states[:raw_bs],
+             )
+             out.topk_p = out_copy.topk_p[:raw_bs]
+             out.topk_index = out_copy.topk_index[:raw_bs]
+diff --git a/python/sglang/srt/speculative/eagle_worker.py b/python/sglang/srt/speculative/eagle_worker.py
+index e268c2a9f..9d1764081 100644
+--- a/python/sglang/srt/speculative/eagle_worker.py
++++ b/python/sglang/srt/speculative/eagle_worker.py
+@@ -1,5 +1,8 @@
+ import logging
++import os
+ import time
++from collections import deque
++from concurrent import futures
+ from typing import List, Optional, Tuple
+ 
+ import torch
+@@ -8,7 +11,8 @@ from sglang.srt.distributed import get_tp_group
+ from sglang.srt.layers.dp_attention import get_attention_tp_group
+ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+ from sglang.srt.layers.sampler import get_token_ids_logprobs, get_top_logprobs
+-from sglang.srt.managers.schedule_batch import ScheduleBatch
++from sglang.srt.managers.io_struct import UpdateWeightFromDiskReqInput
++from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+ from sglang.srt.managers.scheduler import GenerationBatchResult
+ from sglang.srt.managers.tp_worker import TpModelWorker
+ from sglang.srt.mem_cache.common import (
+@@ -139,33 +143,8 @@ class EAGLEWorker(TpModelWorker):
+                 token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+             )
+ 
+-        embed, head = self.target_worker.model_runner.model.get_embed_and_head()
+-
+-        if self.speculative_algorithm.is_eagle3():
+-            # most cases EAGLE3 models don't share lm_head
+-            # but some models (e.g. nvidia/gpt-oss-120b-Eagle3) shares
+-            if (
+-                hasattr(self.draft_model_runner.model, "load_lm_head_from_target")
+-                and self.draft_model_runner.model.load_lm_head_from_target
+-            ):
+-                self.draft_model_runner.model.set_embed_and_head(embed, head)
+-            else:
+-                self.draft_model_runner.model.set_embed(embed)
+-
+-            # grab hot token ids
+-            if self.draft_model_runner.model.hot_token_id is not None:
+-                self.hot_token_id = self.draft_model_runner.model.hot_token_id.to(
+-                    embed.device
+-                )
+-
+-        else:
+-            if self.hot_token_id is not None:
+-                head = head.clone()
+-                self.hot_token_id = self.hot_token_id.to(head.device)
+-                head.data = head.data[self.hot_token_id]
+-
+-            # Share the embedding and lm_head
+-            self.draft_model_runner.model.set_embed_and_head(embed, head)
++        # Set embedding and lm_haad of draft model
++        self.set_embed_and_head()
+ 
+         # Init attention backend and cuda graphs
+         self.draft_model_runner.server_args.disable_cuda_graph = (
+@@ -184,6 +163,22 @@ class EAGLEWorker(TpModelWorker):
+         )
+         self.extend_lens = torch.empty((), dtype=torch.int64, device=self.device)
+ 
++        if server_args.enable_dump_hidden_states:
++            assert server_args.hidden_states_dump_path is not None, (
++                "`hidden_states_dump_path` must be specified when "
++                "`enable_dump_hidden_states` is set"
++            )
++            os.makedirs(server_args.hidden_states_dump_path, exist_ok=True)
++            self.dump_stream = torch.cuda.Stream()
++            self.save_proc_pool = futures.ProcessPoolExecutor(
++                max_workers=server_args.dump_worker_num
++            )
++            self.dump_worker_idx = -1
++            self.dump_buffer_pool: deque = deque()
++            self.prev_reqs: List[Req] = None
++            self.prev_logits_output: LogitsProcessorOutput = None
++            self.prev_accept_length_per_req_cpu: List[int] = None
++
+     def init_attention_backend(self):
+         # Create multi-step attn backends and cuda graph runners
+         draft_backend_factory = DraftBackendFactory(
+@@ -239,10 +234,60 @@ class EAGLEWorker(TpModelWorker):
+                 f"Capture draft extend cuda graph end. Time elapsed: {time.perf_counter() - tic:.2f} s. mem usage={(before_mem - after_mem):.2f} GB. avail mem={after_mem:.2f} GB."
+             )
+ 
++    def set_embed_and_head(self):
++        embed, head = self.target_worker.model_runner.model.get_embed_and_head()
++
++        if self.speculative_algorithm.is_eagle3():
++            # most cases EAGLE3 models don't share lm_head
++            # but some models (e.g. nvidia/gpt-oss-120b-Eagle3) shares
++            if (
++                hasattr(self.draft_model_runner.model, "load_lm_head_from_target")
++                and self.draft_model_runner.model.load_lm_head_from_target
++            ):
++                self.draft_model_runner.model.set_embed_and_head(embed, head)
++            else:
++                self.draft_model_runner.model.set_embed(embed)
++
++            # grab hot token ids
++            if self.draft_model_runner.model.hot_token_id is not None:
++                self.hot_token_id = self.draft_model_runner.model.hot_token_id.to(
++                    embed.device
++                )
++
++        else:
++            if self.hot_token_id is not None:
++                head = head.clone()
++                self.hot_token_id = self.hot_token_id.to(head.device)
++                head.data = head.data[self.hot_token_id]
++
++            # Share the embedding and lm_head
++            self.draft_model_runner.model.set_embed_and_head(embed, head)
++
+     @property
+     def draft_model_runner(self):
+         return self.model_runner
+ 
++    def update_weights_from_disk(self, recv_req: UpdateWeightFromDiskReqInput):
++        """
++        In-place update of the draft model weights from disk.
++        """
++        logger.info(
++            f"Draft model updating weights from disk: {recv_req.model_path}, format: {recv_req.load_format}"
++        )
++        success, message = self.draft_model_runner.update_weights_from_disk(
++            recv_req.model_path,
++            recv_req.load_format,
++            is_draft_model=recv_req.is_draft_model,
++        )
++
++        self.set_embed_and_head()
++
++        with self.draft_tp_context(self.draft_model_runner.tp_group):
++            self.init_attention_backend()
++            self.init_cuda_graphs()
++
++        return success, message
++
+     def forward_batch_generation(self, batch: ScheduleBatch) -> GenerationBatchResult:
+         """Run speculative decoding forward.
+ 
+@@ -655,6 +700,22 @@ class EAGLEWorker(TpModelWorker):
+             batch_result.can_run_cuda_graph,
+         )
+ 
++        if self.server_args.enable_dump_hidden_states:
++            if (
++                self.prev_reqs is not None
++                and self.prev_logits_output.hidden_states is not None
++                and self.prev_logits_output.last_hidden_states is not None
++                and self.prev_accept_length_per_req_cpu is not None
++            ):
++                self.get_hidden_states_for_dump(
++                    self.prev_reqs,
++                    self.prev_logits_output.hidden_states,
++                    self.prev_logits_output.last_hidden_states,
++                    self.prev_accept_length_per_req_cpu,
++                )
++            self.prev_reqs = list(batch.reqs)
++            self.prev_logits_output = logits_output
++
+         vocab_mask = None
+         if batch.has_grammar:
+             # Generate the logit mask for structured output.
+@@ -693,6 +754,9 @@ class EAGLEWorker(TpModelWorker):
+             res.accepted_indices
+         ]
+         logits_output.hidden_states = logits_output.hidden_states[res.accepted_indices]
++        logits_output.last_hidden_states = logits_output.last_hidden_states[
++            res.accepted_indices
++        ]
+ 
+         if self.target_worker.model_runner.hybrid_gdn_config is not None:
+             accepted_length = (
+@@ -744,6 +808,19 @@ class EAGLEWorker(TpModelWorker):
+         )
+         batch.spec_info = res.draft_input
+ 
++        if self.server_args.enable_dump_hidden_states:
++            self.prev_accept_length_per_req_cpu = res.accept_length_per_req_cpu
++            if all(req.finished() for req in self.prev_reqs):
++                self.get_hidden_states_for_dump(
++                    self.prev_reqs,
++                    self.prev_logits_output.hidden_states,
++                    self.prev_logits_output.last_hidden_states,
++                    self.prev_accept_length_per_req_cpu,
++                )
++                self.prev_reqs = None
++                self.prev_logits_output = None
++                self.prev_accept_length_per_req_cpu = None
++
+         return logits_output, res, model_worker_batch, can_run_cuda_graph
+ 
+     def add_logprob_values(
+@@ -973,6 +1050,107 @@ class EAGLEWorker(TpModelWorker):
+         draft_input.topk_p, draft_input.topk_index = fast_topk(probs, self.topk, dim=-1)
+         draft_input.hidden_states = logits_output.hidden_states
+ 
++    def get_hidden_states_for_dump(
++        self,
++        reqs: List[Req],
++        hidden_states: torch.Tensor,
++        last_hidden_states: torch.Tensor,
++        accept_length_per_req_cpu: List[int],
++    ):
++        with torch.cuda.stream(self.dump_stream):
++            hidden_states = hidden_states.cpu()
++            last_hidden_states = last_hidden_states.cpu()
++
++        accept_len_offset = 0
++        for i, req in enumerate(reqs):
++            if req.dump_tokens == 0:
++                if self.dump_buffer_pool:
++                    hs_buf, hs_cap, lhs_buf, lhs_cap = self.dump_buffer_pool.popleft()
++                    setattr(req, "_hs_for_dump_flat_buf", hs_buf)
++                    setattr(req, "_hs_for_dump_flat_cap", hs_cap)
++                    setattr(req, "_last_hs_for_dump_flat_buf", lhs_buf)
++                    setattr(req, "_last_hs_for_dump_flat_cap", lhs_cap)
++
++                req.append_hidden_states_for_dump(
++                    req.hidden_states_for_dump.cpu(),
++                    req.last_hidden_states_for_dump.cpu(),
++                )
++            accept_len = accept_length_per_req_cpu[i] + 1  # +1 for a bonus token
++            req.append_hidden_states_for_dump(
++                hidden_states[accept_len_offset : accept_len_offset + accept_len],
++                last_hidden_states[accept_len_offset : accept_len_offset + accept_len],
++            )
++            accept_len_offset += accept_len
++
++            self._maybe_dump_hidden_states(req)
++
++            if req.finished():
++                self.dump_buffer_pool.append(
++                    (
++                        getattr(req, "_hs_for_dump_flat_buf"),
++                        getattr(req, "_hs_for_dump_flat_cap"),
++                        getattr(req, "_last_hs_for_dump_flat_buf"),
++                        getattr(req, "_last_hs_for_dump_flat_cap"),
++                    )
++                )
++
++        assert accept_len_offset == hidden_states.shape[0]
++
++    def _maybe_dump_hidden_states(self, req: Req):
++        if not req.finished():
++            return
++
++        self.dump_worker_idx = (self.dump_worker_idx + 1) % self.tp_size
++        if self.dump_worker_idx != self.tp_rank:
++            return
++
++        assert (
++            self.server_args.hidden_states_dump_path is not None
++        ), "hidden_states_dump_path must be set"
++
++        if self.server_args.acceptance_rate_threshold < 1.0:
++            acceptance_rate = (req.spec_accepted_tokens + req.spec_verify_ct) / (
++                req.spec_verify_ct * self.server_args.speculative_num_draft_tokens
++            )
++            # Skip dump if acceptance rate is higher than threshold
++            if acceptance_rate >= self.server_args.acceptance_rate_threshold:
++                return
++
++        dump_path = os.path.join(
++            self.server_args.hidden_states_dump_path,
++            f"{req.rid}_data.ckpt",
++        )
++
++        self.save_proc_pool.submit(
++            _dump_hidden_states,
++            dump_path,
++            req.hidden_states_for_dump[: req.seqlen - 1],
++            req.last_hidden_states_for_dump[: req.seqlen - 1],
++            req.origin_input_ids,
++            req.output_ids,
++        )
++
++
++def _dump_hidden_states(
++    dump_path: str,
++    aux_hidden_states_cpu: torch.Tensor,
++    last_hidden_states_cpu: torch.Tensor,
++    origin_input_ids: List[int],
++    output_ids: List[int],
++):
++    input_ids = torch.tensor(origin_input_ids + output_ids[:-1], dtype=torch.long).view(
++        -1
++    )
++    loss_mask = torch.zeros_like(input_ids)
++    loss_mask[len(origin_input_ids) :] = 1
++    save_dict = {
++        "input_ids": input_ids,
++        "loss_mask": loss_mask,
++        "hidden_state": last_hidden_states_cpu,
++        "aux_hidden_state": aux_hidden_states_cpu,
++    }
++    torch.save(save_dict, dump_path)
++
+ 
+ @torch.compile(dynamic=True, disable=_is_npu)
+ def get_last_loc_large_page_size_top_k_1(
+diff --git a/test/srt/rl/test_update_weights_from_disk.py b/test/srt/rl/test_update_weights_from_disk.py
+index 02b283efd..6024cee61 100644
+--- a/test/srt/rl/test_update_weights_from_disk.py
++++ b/test/srt/rl/test_update_weights_from_disk.py
+@@ -9,6 +9,8 @@ import requests
+ import sglang as sgl
+ from sglang.srt.utils import kill_process_tree
+ from sglang.test.test_utils import (
++    DEFAULT_EAGLE_TARGET_MODEL_FOR_TEST_EAGLE3,
++    DEFAULT_MODEL_NAME_FOR_TEST_EAGLE3,
+     DEFAULT_SMALL_MODEL_NAME_FOR_TEST,
+     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
+     DEFAULT_URL_FOR_TEST,
+@@ -155,6 +157,187 @@ class TestServerUpdateWeightsFromDisk(CustomTestCase):
+         self.assertEqual(origin_response[:32], updated_response[:32])
+ 
+ 
++###############################################################################
++# Engine Mode Tests (Single-configuration)
++###############################################################################
++class TestEngineUpdateDraftWeightsFromDisk(CustomTestCase):
++    def setUp(self):
++        self.model = DEFAULT_EAGLE_TARGET_MODEL_FOR_TEST_EAGLE3
++        self.draft_model = DEFAULT_MODEL_NAME_FOR_TEST_EAGLE3
++        # Initialize the engine in offline (direct) mode.
++        self.engine = sgl.Engine(
++            model_path=self.model,
++            tp_size=4,
++            mem_fraction_static=0.7,
++            cuda_graph_max_bs=8,
++            context_length=2048,
++            dtype="float16",
++            speculative_draft_model_path=self.draft_model,
++            speculative_num_steps=3,
++            speculative_eagle_topk=1,
++            speculative_num_draft_tokens=4,
++            speculative_algorithm="EAGLE3",
++        )
++
++    def tearDown(self):
++        self.engine.shutdown()
++
++    def run_decode(self):
++        prompts = ["The capital of France is"]
++        sampling_params = {"temperature": 0, "max_new_tokens": 32}
++        outputs = self.engine.generate(prompts, sampling_params)
++        print("=" * 100)
++        print(
++            f"[Engine Mode] Prompt: {prompts[0]}\nGenerated text: {outputs[0]['text']}"
++        )
++        return outputs[0]["text"]
++
++    def run_update_draft_weights(self, model_path):
++        ret = self.engine.update_weights_from_disk(model_path, is_draft_model=True)
++        print(json.dumps(ret))
++        return ret
++
++    def test_update_draft_weights(self):
++        origin_response = self.run_decode()
++        # Update weights: use new model
++        new_model_path = self.draft_model.replace("lmsys", "qywu").replace(
++            "LLaMA3.1", "Llama-3.1"
++        )
++        ret = self.run_update_draft_weights(new_model_path)
++        self.assertTrue(ret[0])  # ret is a tuple; index 0 holds the success flag
++
++        updated_response = self.run_decode()
++        self.assertEqual(origin_response[:32], updated_response[:32])
++
++        # Revert back to original weights
++        ret = self.run_update_draft_weights(self.draft_model)
++        self.assertTrue(ret[0])
++        reverted_response = self.run_decode()
++        self.assertEqual(origin_response[:32], reverted_response[:32])
++
++    def test_update_weights_unexist_model(self):
++        origin_response = self.run_decode()
++        new_model_path = self.draft_model.replace("-Instruct", "wrong")
++        ret = self.run_update_draft_weights(new_model_path)
++        self.assertFalse(ret[0])
++        updated_response = self.run_decode()
++        self.assertEqual(origin_response[:32], updated_response[:32])
++
++
++# ###############################################################################
++# # HTTP Server Mode Tests (Single-configuration)
++# ###############################################################################
++class TestServerUpdateDraftWeightsFromDisk(CustomTestCase):
++    @classmethod
++    def setUpClass(cls):
++        cls.model = DEFAULT_EAGLE_TARGET_MODEL_FOR_TEST_EAGLE3
++        cls.draft_model = DEFAULT_MODEL_NAME_FOR_TEST_EAGLE3
++        cls.base_url = DEFAULT_URL_FOR_TEST
++        cls.process = popen_launch_server(
++            cls.model,
++            cls.base_url,
++            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
++            other_args=[
++                "--tp-size",
++                "4",
++                "--mem-fraction-static",
++                "0.7",
++                "--cuda-graph-max-bs",
++                "8",
++                "--context-length",
++                "2048",
++                "--dtype",
++                "float16",
++                "--speculative-draft-model-path",
++                cls.draft_model,
++                "--speculative-num-steps",
++                "3",
++                "--speculative-eagle-topk",
++                "1",
++                "--speculative-num-draft-tokens",
++                "4",
++                "--speculative-algorithm",
++                "EAGLE3",
++            ],
++        )
++
++    @classmethod
++    def tearDownClass(cls):
++        kill_process_tree(cls.process.pid)
++
++    def run_decode(self):
++        response = requests.post(
++            self.base_url + "/generate",
++            json={
++                "text": "The capital of France is",
++                "sampling_params": {"temperature": 0, "max_new_tokens": 32},
++            },
++        )
++        print("=" * 100)
++        print(f"[Server Mode] Generated text: {response.json()['text']}")
++        return response.json()["text"]
++
++    def get_draft_model_info(self):
++        response = requests.get(self.base_url + "/get_server_info")
++        model_path = response.json()["speculative_draft_model_path"]
++        print(json.dumps(response.json()))
++        return model_path
++
++    def run_update_draft_weights(self, model_path):
++        response = requests.post(
++            self.base_url + "/update_weights_from_disk",
++            json={"model_path": model_path, "is_draft_model": True},
++        )
++        ret = response.json()
++        print(json.dumps(ret))
++        return ret
++
++    def test_update_draft_weights(self):
++        origin_draft_model_path = self.get_draft_model_info()
++        print(f"[Server Mode] origin_draft_model_path: {origin_draft_model_path}")
++        origin_response = self.run_decode()
++
++        new_model_path = DEFAULT_MODEL_NAME_FOR_TEST_EAGLE3.replace(
++            "lmsys", "qywu"
++        ).replace("LLaMA3.1", "Llama-3.1")
++        ret = self.run_update_draft_weights(new_model_path)
++        self.assertTrue(ret["success"])
++
++        updated_draft_model_path = self.get_draft_model_info()
++        print(f"[Server Mode] updated_draft_model_path: {updated_draft_model_path}")
++        self.assertEqual(updated_draft_model_path, new_model_path)
++        self.assertNotEqual(updated_draft_model_path, origin_draft_model_path)
++
++        updated_response = self.run_decode()
++        self.assertEqual(origin_response[:32], updated_response[:32])
++
++        ret = self.run_update_draft_weights(origin_draft_model_path)
++        self.assertTrue(ret["success"])
++        updated_draft_model_path = self.get_draft_model_info()
++        self.assertEqual(updated_draft_model_path, origin_draft_model_path)
++
++        updated_response = self.run_decode()
++        self.assertEqual(origin_response[:32], updated_response[:32])
++
++    def test_update_draft_weights_unexist_model(self):
++        origin_draft_model_path = self.get_draft_model_info()
++        print(f"[Server Mode] origin_draft_model_path: {origin_draft_model_path}")
++        origin_response = self.run_decode()
++
++        new_model_path = DEFAULT_MODEL_NAME_FOR_TEST_EAGLE3.replace(
++            "-Instruct", "wrong"
++        )
++        ret = self.run_update_draft_weights(new_model_path)
++        self.assertFalse(ret["success"])
++
++        updated_draft_model_path = self.get_draft_model_info()
++        print(f"[Server Mode] updated_draft_model_path: {updated_draft_model_path}")
++        self.assertEqual(updated_draft_model_path, origin_draft_model_path)
++
++        updated_response = self.run_decode()
++        self.assertEqual(origin_response[:32], updated_response[:32])
++
++
+ class TestServerUpdateWeightsFromDiskAbortAllRequests(CustomTestCase):
+     @classmethod
+     def setUpClass(cls):
