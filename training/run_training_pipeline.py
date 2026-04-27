@@ -4,7 +4,7 @@ Training pipeline script that:
 1. Checks if hidden states chunks meet file count threshold (polls every 10s if not met)
 2. Atomically moves ready chunks to processing directory
 3. Runs training via torchrun if threshold is met
-4. Sends curl request to sglang server with draft-model-dir
+4. Sends curl request to server with draft-model-dir
 5. Cleans up processed chunks
 6. Repeats from step 1 (continuous training loop)
 
@@ -33,6 +33,7 @@ Completion Mechanism:
 """
 
 import argparse
+from collections import deque
 import glob
 import json
 import os
@@ -153,46 +154,98 @@ def run_training_script(
     max_length: int,
     chat_template: str,
     baseline_dir: str,
-    nproc_per_node: int
+    nproc_per_node: int,
+    max_retries: int,
+    copy_lm_head_from_target: bool = False,
+    preserve_draft_vocab_size: bool = False,
+    report_to: str = "none",
+    wandb_project: str = None,
+    wandb_name: str = None,
+    wandb_group: str = None,
+    wandb_id: str = None,
+    log_steps: int = 50
 ) -> bool:
     """Run the training script via torchrun."""
-    cmd = [
-        "torchrun",
-        "--standalone",
-        "--nproc_per_node", str(nproc_per_node),
-        train_script,
-        "--target-model-path", target_model_path,
-        "--draft-model-config", draft_model_config,
-        "--train-hidden-states-path", train_hidden_states_path,
-        "--output-dir", output_dir,
-        "--draft-global-batch-size", str(draft_global_batch_size),
-        "--draft-micro-batch-size", str(draft_micro_batch_size),
-        "--num-epochs", str(num_epochs),
-        "--learning-rate", str(learning_rate),
-        "--max-length", str(max_length),
-        "--chat-template", chat_template,
-    ]
-    if baseline_dir is not None:
-        cmd.extend(["--baseline-dir", baseline_dir])
+    def build_cmd(micro_batch_size: int) -> List[str]:
+        cmd = [
+            "torchrun",
+            "--standalone",
+            "--nproc_per_node", str(nproc_per_node),
+            train_script,
+            "--target-model-path", target_model_path,
+            "--draft-model-config", draft_model_config,
+            "--train-hidden-states-path", train_hidden_states_path,
+            "--output-dir", output_dir,
+            "--draft-global-batch-size", str(draft_global_batch_size),
+            "--draft-micro-batch-size", str(micro_batch_size),
+            "--num-epochs", str(num_epochs),
+            "--learning-rate", str(learning_rate),
+            "--max-length", str(max_length),
+            "--chat-template", chat_template,
+            "--report-to", report_to,
+            "--log-steps", str(log_steps),
+        ]
+        if baseline_dir is not None:
+            cmd.extend(["--baseline-dir", baseline_dir])
+        if copy_lm_head_from_target:
+            cmd.append("--copy-lm-head-from-target")
+        if preserve_draft_vocab_size:
+            cmd.append("--preserve-draft-vocab-size")
+        if report_to == "wandb":
+            if wandb_project:
+                cmd.extend(["--wandb-project", wandb_project])
+            if wandb_name:
+                cmd.extend(["--wandb-name", wandb_name])
+            if wandb_group:
+                cmd.extend(["--wandb-group", wandb_group])
+            if wandb_id:
+                cmd.extend(["--wandb-id", wandb_id])
+        return cmd
 
-    print(f"Running training script: {' '.join(cmd)}")
+    # Retry loop with streaming stdout/err and tail buffer for error reporting
+    for attempt in range(1, max_retries + 1):
+        use_micro_batch = 1 if attempt == max_retries else draft_micro_batch_size
+        attempt_cmd = build_cmd(use_micro_batch)
+        print(f"\n--- Training attempt {attempt}/{max_retries} ---")
+        if attempt == max_retries and use_micro_batch != draft_micro_batch_size:
+            print("Last attempt: forcing --draft-micro-batch-size=1 to reduce memory usage.")
+        print(f"Running training script: {' '.join(attempt_cmd)}")
+        log_tail = deque(maxlen=200)
+        try:
+            proc = subprocess.Popen(
+                attempt_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            assert proc.stdout is not None  # for type checkers
+            for line in proc.stdout:
+                print(line, end="")
+                log_tail.append(line.rstrip("\n"))
+            proc.wait()
+            if proc.returncode == 0:
+                print(f"Training attempt {attempt} succeeded.")
+                return True
+            print(f"Training attempt {attempt} failed with return code {proc.returncode}")
+        except Exception as e:
+            print(f"Error running training script on attempt {attempt}: {e}")
 
+        if attempt < max_retries:
+            print("Retrying training with the same config...")
+        else:
+            if log_tail:
+                print("\nTail of last attempt output:")
+                for line in log_tail:
+                    print(line)
+    return False
+
+
+def deploy_draft_model(server_host: str, server_port: int, model_path: str) -> bool:
+    """Deploy draft model by sending update request."""
     try:
-        result = subprocess.run(cmd, check=True, capture_output=False)
-        return result.returncode == 0
-    except subprocess.CalledProcessError as e:
-        print(f"Error: Training script failed with return code {e.returncode}")
-        return False
-    except Exception as e:
-        print(f"Error running training script: {e}")
-        return False
-
-
-def deploy_draft_model(sglang_host: str, sglang_port: int, model_path: str) -> bool:
-    """Deploy draft model to SGLang server by sending update request."""
-    try:
-        # Construct the SGLang API endpoint URL
-        sglang_url = f"http://{sglang_host}:{sglang_port}/update_weights_from_disk"
+        # Construct the server API endpoint URL
+        server_url = f"http://{server_host}:{server_port}/update_weights_from_disk"
 
         # Construct the payload
         payload = json.dumps({"model_path": model_path, "is_draft_model": True})
@@ -200,12 +253,12 @@ def deploy_draft_model(sglang_host: str, sglang_port: int, model_path: str) -> b
         cmd = [
             "curl",
             "-X", "POST",
-            sglang_url,
+            server_url,
             "-H", "Content-Type: application/json",
             "-d", payload
         ]
 
-        print(f"Deploying draft model to SGLang server: {' '.join(cmd)}")
+        print(f"Deploying draft model to server: {' '.join(cmd)}")
 
         result = subprocess.run(cmd, check=True, capture_output=True, text=True)
         print(f"SGLang server response: {result.stdout}")
@@ -243,6 +296,54 @@ def cleanup_and_archive(hidden_states_path: str, output_dir: str) -> None:
         print(f"Error during cleanup: {e}")
 
 
+def load_wandb_run_id(output_dir: str) -> str:
+    """Load wandb run id from file if it exists."""
+    run_id_file = os.path.join(output_dir, ".wandb_run_id")
+    if os.path.exists(run_id_file):
+        try:
+            with open(run_id_file, 'r') as f:
+                run_id = f.read().strip()
+                if run_id:
+                    print(f"Found existing W&B run ID: {run_id}")
+                    return run_id
+        except Exception as e:
+            print(f"Warning: Failed to load W&B run ID: {e}")
+    return None
+
+
+def save_wandb_run_id(output_dir: str, run_id: str) -> None:
+    """Save wandb run id to file for future cycles."""
+    if not run_id:
+        return
+    run_id_file = os.path.join(output_dir, ".wandb_run_id")
+    try:
+        os.makedirs(output_dir, exist_ok=True)
+        with open(run_id_file, 'w') as f:
+            f.write(run_id)
+        print(f"Saved W&B run ID: {run_id}")
+    except Exception as e:
+        print(f"Warning: Failed to save W&B run ID: {e}")
+
+
+def extract_wandb_run_id_from_output(cycle_output_dir: str) -> str:
+    """Extract wandb run id from training output directory."""
+    # Look for wandb directory in output
+    wandb_dir = os.path.join(cycle_output_dir, "wandb")
+    if os.path.exists(wandb_dir):
+        # Find the latest run directory
+        run_dirs = glob.glob(os.path.join(wandb_dir, "run-*"))
+        if run_dirs:
+            latest_run_dir = max(run_dirs, key=os.path.getmtime)
+            # Extract run id from directory name (format: run-YYYYMMDD_HHMMSS-RUN_ID)
+            run_name = os.path.basename(latest_run_dir)
+            parts = run_name.split('-')
+            if len(parts) >= 3:
+                run_id = parts[2]
+                print(f"Extracted W&B run ID from output: {run_id}")
+                return run_id
+    return None
+
+
 def wait_for_data(hidden_states_dir: str, threshold: int, poll_interval: int = 10) -> Tuple[List[str], int]:
     """
     Wait until hidden states chunks meet threshold, polling every poll_interval seconds.
@@ -262,16 +363,18 @@ def wait_for_data(hidden_states_dir: str, threshold: int, poll_interval: int = 1
         time.sleep(poll_interval)
 
 
-def run_training_cycle(args, previous_draft_model_path: str = None) -> Tuple[bool, str]:
+def run_training_cycle(args, previous_draft_model_path: str = None, is_first_cycle: bool = False, wandb_run_id: str = None) -> Tuple[bool, str, str]:
     """
     Run one complete training cycle: wait for data, train, deploy, cleanup.
 
     Args:
         args: Command-line arguments
         previous_draft_model_path: Path to draft model from previous cycle (None for first cycle)
+        is_first_cycle: Whether this is the first training cycle
+        wandb_run_id: W&B run ID for resuming (None for first cycle)
 
     Returns:
-        Tuple of (success: bool, draft_model_path: str or None)
+        Tuple of (success: bool, draft_model_path: str or None, wandb_run_id: str or None)
     """
     # Step 1: Wait for sufficient hidden states chunks
     print(f"Checking for ready chunks in {args.hidden_states_dir}...")
@@ -308,6 +411,8 @@ def run_training_cycle(args, previous_draft_model_path: str = None) -> Tuple[boo
 
     # Step 4: Run training script
     print(f"Starting training with {total_files} files...")
+    # Copy lm_head from target only on first cycle and if enabled
+    copy_lm_head = is_first_cycle and args.copy_lm_head_from_target
     training_success = run_training_script(
         train_script=args.train_script,
         draft_model_config=args.draft_model_config,
@@ -322,13 +427,29 @@ def run_training_cycle(args, previous_draft_model_path: str = None) -> Tuple[boo
         chat_template=args.chat_template,
         baseline_dir=baseline_dir,
         nproc_per_node=args.nproc_per_node,
+        max_retries=args.max_retries,
+        copy_lm_head_from_target=copy_lm_head,
+        preserve_draft_vocab_size=args.preserve_draft_vocab_size,
+        report_to=args.report_to,
+        wandb_project=args.wandb_project,
+        wandb_name=args.wandb_name,
+        wandb_group=args.wandb_group,
+        wandb_id=wandb_run_id,
+        log_steps=args.log_steps,
     )
 
     if not training_success:
         print("Training failed. Skipping deployment and cleanup.")
-        return False, None
+        return False, None, wandb_run_id
 
     print("Training completed successfully!")
+
+    # Extract wandb run id if this is wandb logging and we don't have run id yet
+    new_wandb_run_id = wandb_run_id
+    if args.report_to == "wandb" and not wandb_run_id:
+        extracted_run_id = extract_wandb_run_id_from_output(cycle_output_dir)
+        if extracted_run_id:
+            new_wandb_run_id = extracted_run_id
 
     # Step 5: Copy final epoch to draft model directory with dataset name
     final_epoch_path = f"{cycle_output_dir}/epoch_{args.num_epochs - 1}"
@@ -349,7 +470,7 @@ def run_training_cycle(args, previous_draft_model_path: str = None) -> Tuple[boo
         print(f"Draft model saved to: {draft_model_path}")
     else:
         print(f"Warning: Final epoch path not found: {final_epoch_path}")
-        return False, None
+        return False, None, new_wandb_run_id
 
     # Step 6: Cleanup and archive
     if not args.skip_cleanup:
@@ -360,7 +481,7 @@ def run_training_cycle(args, previous_draft_model_path: str = None) -> Tuple[boo
         print("Skipping cleanup (--skip-cleanup flag set)")
 
     print("Training cycle completed successfully!")
-    return True, draft_model_path
+    return True, draft_model_path, new_wandb_run_id
 
 
 def main():
@@ -457,20 +578,67 @@ def main():
         help="Seconds to wait between threshold checks (default: 10)"
     )
     parser.add_argument(
-        "--sglang-host",
+        "--server-host",
         default='127.0.0.1',
-        help="SGLang server URL for model deployment"
+        help="Server host for model deployment"
     )
     parser.add_argument(
-        "--sglang-port",
+        "--server-port",
         type=int,
         default=30000,
-        help="SGLang server URL for model deployment"
+        help="Server port for model deployment"
     )
     parser.add_argument(
         "--skip-cleanup",
         action="store_true",
         help="Skip cleanup of training data and hidden states"
+    )
+    parser.add_argument(
+        "--copy-lm-head-from-target",
+        action="store_true",
+        help="Copy lm_head weights from target model to draft model on the first training cycle only"
+    )
+    parser.add_argument(
+        "--max-retries",
+        type=int,
+        default=3,
+        help="Number of times to retry a failed training run before giving up (default: 3)"
+    )
+    parser.add_argument(
+        "--preserve-draft-vocab-size",
+        action="store_true",
+        help="Whether to preserve the original draft_vocab_size in config when saving (keep as None if it was None)"
+    )
+    parser.add_argument(
+        "--report-to",
+        type=str,
+        default="none",
+        choices=["wandb", "tensorboard", "swanlab", "mlflow", "none"],
+        help="The integration to report results and logs to (default: none)"
+    )
+    parser.add_argument(
+        "--wandb-project",
+        type=str,
+        default=None,
+        help="The project name for W&B"
+    )
+    parser.add_argument(
+        "--wandb-name",
+        type=str,
+        default=None,
+        help="The run name for W&B"
+    )
+    parser.add_argument(
+        "--wandb-group",
+        type=str,
+        default=None,
+        help="The group name for W&B (used to organize related runs)"
+    )
+    parser.add_argument(
+        "--log-steps",
+        type=int,
+        default=50,
+        help="Log training metrics every N steps (default: 50)"
     )
 
     args = parser.parse_args()
@@ -484,6 +652,11 @@ def main():
 
     cycle_count = 0
     previous_draft_model_path = None
+    wandb_run_id = None
+
+    # Load existing wandb run id if resuming
+    if args.report_to == "wandb":
+        wandb_run_id = load_wandb_run_id(args.draft_model_dir)
 
     try:
         while True:
@@ -492,18 +665,33 @@ def main():
             print(f"Training Cycle #{cycle_count}")
             print(f"{'='*60}\n")
 
-            success, new_draft_model_path = run_training_cycle(args, previous_draft_model_path)
+            is_first_cycle = (cycle_count == 1)
+            success, new_draft_model_path, new_wandb_run_id = run_training_cycle(
+                args, previous_draft_model_path, is_first_cycle, wandb_run_id
+            )
 
             if not success:
                 print(f"Cycle #{cycle_count} failed. Continuing to next cycle...\n")
-                # Keep previous draft model path for retry
+                # Keep previous draft model path and wandb run id for retry
             else:
                 print(f"Cycle #{cycle_count} completed successfully!\n")
 
+                # Save wandb run id for future cycles
+                if args.report_to == "wandb" and new_wandb_run_id:
+                    if not wandb_run_id:
+                        # First successful cycle - save the run id
+                        wandb_run_id = new_wandb_run_id
+                        save_wandb_run_id(args.draft_model_dir, wandb_run_id)
+                        print(f"W&B run initialized. Future cycles will resume this run.")
+                    elif wandb_run_id != new_wandb_run_id:
+                        # Run id changed (shouldn't happen, but update if it does)
+                        wandb_run_id = new_wandb_run_id
+                        save_wandb_run_id(args.draft_model_dir, wandb_run_id)
+
                 # Deploy the trained draft model to SGLang server
                 if new_draft_model_path:
-                    print(f"Deploying draft model to SGLang server at {args.sglang_host}:{args.sglang_port}...")
-                    deploy_success = deploy_draft_model(args.sglang_host, args.sglang_port, new_draft_model_path)
+                    print(f"Deploying draft model to server at {args.server_host}:{args.server_port}...")
+                    deploy_success = deploy_draft_model(args.server_host, args.server_port, new_draft_model_path)
 
                     if deploy_success:
                         print("Draft model deployed successfully!")

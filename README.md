@@ -36,12 +36,12 @@ pip install -e "python"
 Launch the inference server with speculative decoding and hidden state dumping enabled:
 
 ```bash
-python -m sglang.launch_server \
+FLASHINFER_DISABLE_VERSION_CHECK=1 python -m sglang.launch_server \
     --model /path/to/gpt-oss-120b \
     --tp 4 \
     --disable-radix-cache \
     --speculative-algorithm EAGLE3 \
-    --speculative-draft-model-path lmsys/EAGLE3-gpt-oss-120b-bf16 \
+    --speculative-draft-model-path nvidia/gpt-oss-120b-Eagle3-long-context \
     --speculative-num-steps 3 \
     --speculative-eagle-topk 1 \
     --speculative-num-draft-tokens 4 \
@@ -61,35 +61,51 @@ Key parameters:
 
 ### Step 2: Draft Model Training Engine
 
-On a separate training node, launch the draft model training pipeline. The training engine monitors the shared storage for accumulated hidden states and triggers fine-tuning cycles.
+On a separate training node, build SpecForge with the TIDE patch:
+
+```bash
+# Clone SpecForge and checkout the base commit
+git clone https://github.com/sgl-project/SpecForge.git
+cd SpecForge
+git checkout cd32229dd27c1f14fdedc8cb928762d94142ac98
+
+# Apply the TIDE patch
+git apply /path/to/tide_experimental/training/specforge_tide.diff
+
+# Install SpecForge
+pip install -v .
+```
+
+Launch the draft model training pipeline. The training engine monitors the shared storage for accumulated hidden states and triggers fine-tuning cycles.
 
 ```bash
 cd /path/to/tide_experimental/training
 
 python3 run_training_pipeline.py \
     --nproc-per-node 8 \
-    --train-script ./scripts/train_eagle3_offline.py \
-    --draft-model-config ./configs/gpt-oss-120B-eagle3.json \
+    --train-script /path/to/SpecForge/scripts/train_eagle3_offline.py \
+    --load-draft-model-path /path/to/nvidia/gpt-oss-120b-Eagle3-long-context \
+    --draft-model-config /path/to/nvidia/gpt-oss-120b-Eagle3-long-context/config.json \
     --hidden-states-dir /path/to/shared_storage/hidden_states \
-    --target-model-path /path/to/gpt-oss-120b \
+    --target-model-path lmsys/gpt-oss-120b-bf16 \
     --output-dir ./outputs \
     --draft-model-dir ./draft_models \
     --draft-global-batch-size 16 \
-    --draft-micro-batch-size 1 \
-    --num-epochs 2 \
+    --draft-micro-batch-size 2 \
+    --num-epochs 3 \
     --learning-rate 1e-4 \
-    --max-length 2048 \
+    --max-length 4096 \
     --chat-template gpt-oss \
-    --threshold 25 \
-    --sglang-host <inference_node_ip> \
-    --sglang-port 30000
+    --threshold 4096 \
+    --server-host <inference_node_ip> \
+    --server-port 30000
 ```
 
 Key parameters:
 - `--hidden-states-dir`: Must point to the same shared storage path as `--hidden-states-dump-path` in Step 1
 - `--draft-global-batch-size 16`: Global batch size for training
-- `--threshold 25`: Number of hidden state chunks to accumulate before triggering a training cycle
-- `--sglang-host` / `--sglang-port`: Address of the inference server for deploying updated draft model checkpoints
+- `--threshold 4096`: Number of hidden state chunks to accumulate before triggering a training cycle
+- `--server-host` / `--server-port`: Address of the inference server for deploying updated draft model checkpoints
 
 The training pipeline operates in a continuous loop:
 1. Polls the shared storage for accumulated hidden state chunks (every 10 seconds)
@@ -108,11 +124,12 @@ cd /path/to/tide_experimental/benchmark
 python3 bench_hf_datasets.py \
     --dataset Aeala/ShareGPT_Vicuna_unfiltered \
     --num-prompts 100000 \
-    --concurrency 32 \
+    --concurrency 64 \
     --host <inference_node_ip> \
     --port 30000 \
     --tokenizer /path/to/gpt-oss-120b \
-    --disable-ignore-eos
+    --disable-ignore-eos \
+    --log-interval 30
 ```
 
 Key parameters:
